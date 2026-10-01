@@ -1,0 +1,66 @@
+# =========================
+# VARIABLES DE ENTORNO
+# =========================
+.env
+**/.env
+.env.*
+**/.env.*
+
+# =========================
+# PYTHON
+# =========================
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyo
+
+.venv/
+**/.venv/
+venv/
+**/venv/
+
+# =========================
+# FASTAPI / BACKEND
+# =========================
+backend/data/*
+!backend/data/.gitkeep
+
+# Archivos Excel de pruebas o cargados
+*.xlsx
+*.xls
+
+# =========================
+# AGENTE LOCAL
+# =========================
+agent/build/
+agent/dist/
+agent/logs/
+
+*.spec
+
+# =========================
+# NEXT / REACT
+# =========================
+node_modules/
+**/node_modules/
+
+.next/
+**/.next/
+
+out/
+dist/
+
+# =========================
+# LOGS
+# =========================
+*.log
+logs/
+
+# =========================
+# SISTEMA / EDITORES
+# =========================
+.DS_Store
+Thumbs.db
+
+.vscode/
+.idea/
