@@ -1,0 +1,590 @@
+--- a/desktop/app/services/printer.py
++++ b/desktop/app/services/printer.py
+@@ -2,7 +2,7 @@
+ 
+ import win32print
+ 
+-from label.tspl import build_tspl
++from label.tspl import build_diagnostic_tspl, build_tspl
+ 
+ import logging
+ 
+@@ -16,6 +16,11 @@
+ 
+ 
+ class SimulationLabelPrinter(LabelPrinter):
++
++    def diagnose(self) -> None:
++        tspl = build_diagnostic_tspl()
++        logger.info("DIAGNOSTICO IMPRESORA SIMULADO: %s bytes TSPL; %r",
++                    len(tspl.encode("cp1252")), tspl)
+ 
+     def print_label(self, label_data: dict) -> None:
+ 
+@@ -41,10 +46,19 @@
+ 
+     def print_label(self, label_data: dict) -> None:
+         tspl = build_tspl(label_data)
++        self._send_raw(tspl, "Etiqueta de producción")
++
++    def diagnose(self) -> None:
++        self._send_raw(build_diagnostic_tspl(), "Diagnóstico de impresora")
++
++    def _send_raw(self, tspl: str, document_name: str) -> None:
+ 
+         printer = None
+ 
+         try:
++            payload = tspl.encode("cp1252", errors="replace")
++            logger.info("Impresora exacta: %r | Bytes TSPL preparados: %s",
++                        self.printer_name, len(payload))
+             logger.info(
+                 "Intentando imprimir en: %s",
+                 self.printer_name,
+@@ -54,28 +68,33 @@
+                 self.printer_name
+             )
+ 
+-            win32print.StartDocPrinter(
++            job_id = win32print.StartDocPrinter(
+                 printer,
+                 1,
+                 (
+-                    "Etiqueta de producción",
++                    document_name,
+                     None,
+                     "RAW",
+                 ),
+             )
++
++            if not job_id:
++                raise OSError("Windows no aceptó el trabajo RAW")
++            logger.info("Windows acepta el trabajo RAW: job_id=%s", job_id)
+ 
+             try:
+                 win32print.StartPagePrinter(
+                     printer
+                 )
+ 
+-                win32print.WritePrinter(
++                written = win32print.WritePrinter(
+                     printer,
+-                    tspl.encode(
+-                        "cp1252",
+-                        errors="replace",
+-                    ),
++                    payload,
+                 )
++                logger.info("WritePrinter retornó: %r | Bytes preparados: %s",
++                            written, len(payload))
++                if written != len(payload):
++                    raise OSError(f"Escritura RAW incompleta: {written}/{len(payload)} bytes")
+ 
+                 win32print.EndPagePrinter(
+                     printer
+@@ -87,7 +106,7 @@
+                 )
+ 
+             logger.info(
+-                "Etiqueta enviada correctamente a: %s",
++                "Trabajo RAW enviado a: %s (aceptación del spooler; impresión física no confirmada)",
+                 self.printer_name,
+             )
+ 
+@@ -100,9 +119,11 @@
+ 
+         finally:
+             if printer is not None:
+-                win32print.ClosePrinter(
+-                    printer
+-                )
++                try:
++                    win32print.ClosePrinter(printer)
++                except Exception:
++                    logger.exception("Error cerrando impresora: %r", self.printer_name)
++                    raise
+ 
+ 
+ def create_label_printer(
+@@ -120,4 +141,4 @@
+ 
+     raise ValueError(
+         f"Modo de impresora no soportado: {mode}"
+-    )+    )
+--- a/desktop/app/services/balance.py
++++ b/desktop/app/services/balance.py
+@@ -3,6 +3,8 @@
+ import serial
+ 
+ import logging
++import math
++import time
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -25,6 +27,10 @@
+             "connected": True,
+         }
+ 
++    def diagnose(self, seconds: float = 5) -> bytes:
++        logger.info("DIAGNOSTICO BALANZA SIMULADO: duración=%s s; no se abre hardware", seconds)
++        return b""
++
+ 
+ class SerialBalanceReader(BalanceReader):
+ 
+@@ -42,14 +48,73 @@
+                 "El puerto de la balanza no está configurado"
+             )
+ 
+-        self.connection = serial.Serial(
+-            port=port,
+-            baudrate=int(baudrate),
+-            bytesize=int(bytesize),
+-            parity=parity,
+-            stopbits=float(stopbits),
+-            timeout=float(timeout),
+-        )
++        logger.info("Abriendo balanza: Puerto: %s | Baudrate: %s | %s%s%s | timeout=%s",
++                    port, baudrate, bytesize, parity, stopbits, timeout)
++        try:
++            self.connection = serial.Serial(
++                port=port,
++                baudrate=int(baudrate),
++                bytesize=int(bytesize),
++                parity=parity,
++                stopbits=float(stopbits),
++                timeout=float(timeout),
++            )
++        except Exception as error:
++            # pyserial puede envolver el error de Windows como texto en SerialException.
++            detail = repr(error)
++            if isinstance(error, FileNotFoundError) or "FileNotFoundError" in detail:
++                reason = "Puerto inexistente o dispositivo desconectado"
++            elif isinstance(error, PermissionError) or "PermissionError" in detail:
++                reason = "Puerto ocupado o acceso denegado por Windows"
++            else:
++                reason = "No se pudo abrir/configurar el puerto"
++            logger.exception("%s: %s", reason, port)
++            raise
++        logger.info("Puerto abierto correctamente: %s", self.connection.port)
++
++    @staticmethod
++    def _log_raw(raw_data: bytes) -> None:
++        logger.info("Bytes recibidos: %s | RAW BALANZA: %r", len(raw_data), raw_data)
++        if any(value > 127 or (value < 32 and value not in (9, 10, 13)) or value == 127
++               for value in raw_data):
++            logger.warning("Bytes no imprimibles/no ASCII recibidos; verificar baudrate y trama")
++
++    def diagnose(self, seconds: float = 5) -> bytes:
++        seconds = float(seconds)
++        if not math.isfinite(seconds) or seconds <= 0:
++            raise ValueError("diagnostic_seconds debe ser un número positivo finito")
++        logger.info("DIAGNOSTICO BALANZA INICIADO")
++        logger.info("Puerto: %s | Baudrate: %s | Duración: %s segundos",
++                    self.connection.port, self.connection.baudrate, seconds)
++        received = bytearray()
++        original_timeout = self.connection.timeout
++        try:
++            if not self.connection.is_open:
++                raise serial.SerialException("El puerto está cerrado")
++            self.connection.timeout = 0
++            deadline = time.monotonic() + seconds
++            while time.monotonic() < deadline:
++                waiting = self.connection.in_waiting
++                if waiting:
++                    raw_data = self.connection.read(waiting)
++                    received.extend(raw_data)
++                    self._log_raw(raw_data)
++                else:
++                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
++            if not received:
++                logger.warning("Puerto abierto pero sin datos: No se recibieron datos durante %g segundos",
++                               seconds)
++            return bytes(received)
++        except Exception:
++            logger.exception("Error durante el diagnóstico de balanza")
++            raise
++        finally:
++            logger.info("DIAGNOSTICO BALANZA FINALIZADO | Bytes recibidos totales: %s", len(received))
++            try:
++                self.connection.timeout = original_timeout
++            except Exception:
++                logger.exception("Error restaurando timeout de balanza")
++                raise
+ 
+     def read_weight(self) -> dict:
+         try:
+@@ -59,6 +124,10 @@
+                 "RAW BALANZA: %r",
+                 raw_data,
+             )
++            if not raw_data:
++                logger.warning("Puerto abierto pero sin datos en readline; ejecutar diagnóstico RAW")
++            else:
++                self._log_raw(raw_data)
+ 
+             raise NotImplementedError(
+                 "Formato de trama pendiente de implementar"
+@@ -96,4 +165,4 @@
+ 
+     raise ValueError(
+         f"Modo de balanza no soportado: {mode}"
+-    )+    )
+--- a/desktop/app/label/tspl.py
++++ b/desktop/app/label/tspl.py
+@@ -1,3 +1,8 @@
++def build_diagnostic_tspl() -> str:
++    # Usa el tamaño/configuración actuales; no calibra ni guarda parámetros.
++    return 'CLS\r\nTEXT 30,30,"3",0,1,1,"TEST IMPRESORA"\r\nPRINT 1\r\n'
++
++
+ def build_tspl(label_data: dict) -> str:
+     producto = label_data.get("producto", "")
+     cliente = label_data.get("cliente", "")
+@@ -27,4 +32,4 @@
+         'PRINT 1',
+     ]
+ 
+-    return "\n".join(lines)+    return "\n".join(lines)
+--- a/desktop/app/config.py
++++ b/desktop/app/config.py
+@@ -73,6 +73,10 @@
+     fallback="1",
+ )
+ 
++BALANCE_DIAGNOSTIC_SECONDS = config.getfloat(
++    "balance", "diagnostic_seconds", fallback=5.0,
++)
++
+ 
+ # -------------------------
+ # Impresora
+@@ -111,4 +115,4 @@
+     "codigo": "Codigo",
+     "cliente": "Cliente",
+     "maquina": "Maquina",
+-}+}
+--- a/desktop/config.ini
++++ b/desktop/config.ini
+@@ -6,10 +6,11 @@
+ parity = N
+ stopbits = 1
+ timeout = 1
++diagnostic_seconds = 5
+ 
+ [printer]
+ mode = simulation
+ name = TSC TTP-2410MT
+ 
+ [production]
+-day_start = 06:00+day_start = 06:00
+--- a/desktop/app/main.py
++++ b/desktop/app/main.py
+@@ -1,5 +1,6 @@
+ import logging
+ import sys
++import argparse
+ 
+ from PyQt5.QtWidgets import QApplication
+ 
+@@ -9,6 +10,13 @@
+ 
+ def main():
+     configure_logging()
++
++    if any(arg == "--diagnostico" or arg.startswith("--diagnostico=") for arg in sys.argv[1:]):
++        parser = argparse.ArgumentParser(description="Diagnóstico de hardware")
++        parser.add_argument("--diagnostico", choices=("impresora", "balanza"), required=True)
++        arguments = parser.parse_args()
++        from diagnostics import run_diagnostic
++        sys.exit(run_diagnostic(arguments.diagnostico))
+ 
+     logger = logging.getLogger(__name__)
+ 
+@@ -31,4 +39,4 @@
+ 
+ 
+ if __name__ == "__main__":
+-    main()+    main()
+--- /dev/null
++++ b/desktop/app/diagnostics.py
+@@ -0,0 +1,40 @@
++"""Pruebas explícitas de hardware, sin UI, Excel ni parsing de peso."""
++import logging
++
++import config
++from services.balance import create_balance_reader
++from services.printer import create_label_printer
++
++logger = logging.getLogger(__name__)
++
++
++def run_diagnostic(device: str) -> int:
++    balance = None
++    try:
++        if device == "impresora":
++            logger.info("DIAGNOSTICO IMPRESORA INICIADO | modo=%s | nombre=%r",
++                        config.PRINTER_MODE, config.PRINTER_NAME)
++            create_label_printer(config.PRINTER_MODE, config.PRINTER_NAME).diagnose()
++        elif device == "balanza":
++            logger.info("DIAGNOSTICO BALANZA SOLICITADO | modo=%s", config.BALANCE_MODE)
++            balance = create_balance_reader(
++                mode=config.BALANCE_MODE, port=config.BALANCE_PORT,
++                baudrate=config.BALANCE_BAUDRATE, bytesize=config.BALANCE_BYTESIZE,
++                parity=config.BALANCE_PARITY, stopbits=config.BALANCE_STOPBITS,
++                timeout=config.BALANCE_TIMEOUT,
++            )
++            balance.diagnose(config.BALANCE_DIAGNOSTIC_SECONDS)
++        else:
++            raise ValueError(f"Diagnóstico desconocido: {device}")
++        return 0
++    except Exception:
++        logger.exception("Diagnóstico fallido: %s", device)
++        return 1
++    finally:
++        if balance is not None and hasattr(balance, "connection"):
++            try:
++                balance.connection.close()
++                logger.info("Puerto de diagnóstico cerrado")
++            except Exception:
++                logger.exception("Error cerrando puerto de diagnóstico")
++                return 1
+--- /dev/null
++++ b/desktop/tests/test_hardware_diagnostics.py
+@@ -0,0 +1,139 @@
++import sys
++import unittest
++from pathlib import Path
++from unittest.mock import MagicMock, patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
++
++import config
++from diagnostics import run_diagnostic
++from label.tspl import build_diagnostic_tspl
++from services.balance import SerialBalanceReader
++import serial
++from services.printer import TSCWindowsPrinter
++
++
++class HardwareDiagnosticsTests(unittest.TestCase):
++    def make_balance(self, connection):
++        with patch("services.balance.serial.Serial", return_value=connection):
++            return SerialBalanceReader("COM1", 19200, 8, "N", 1, 1)
++
++    def test_serial_raw_without_line_ending_and_non_ascii(self):
++        connection = MagicMock(port="COM1", baudrate=19200, timeout=1, is_open=True)
++        connection.in_waiting = 4
++        connection.read.return_value = b"12\xff\x00"
++        reader = self.make_balance(connection)
++        with patch("services.balance.time.monotonic", side_effect=[0, 0, 6]):
++            with self.assertLogs("services.balance", level="INFO") as logs:
++                self.assertEqual(reader.diagnose(5), b"12\xff\x00")
++        connection.read.assert_called_once_with(4)
++        connection.write.assert_not_called()
++        self.assertEqual(connection.timeout, 1)
++        self.assertTrue(any("RAW BALANZA:" in line for line in logs.output))
++        self.assertTrue(any("no ASCII" in line for line in logs.output))
++
++    def test_serial_silence(self):
++        connection = MagicMock(port="COM1", baudrate=9600, timeout=1, is_open=True)
++        connection.in_waiting = 0
++        reader = self.make_balance(connection)
++        with patch("services.balance.time.monotonic", side_effect=[0, 0, 0, 6]):
++            with patch("services.balance.time.sleep"):
++                with self.assertLogs("services.balance") as logs:
++                    self.assertEqual(reader.diagnose(5), b"")
++        self.assertTrue(any("No se recibieron datos durante 5 segundos" in line for line in logs.output))
++        connection.read.assert_not_called()
++        connection.write.assert_not_called()
++
++    def test_serial_open_errors_have_traceback(self):
++        for error, reason in [(FileNotFoundError(2, "missing"), "inexistente"),
++                              (PermissionError(13, "denied"), "ocupado")]:
++            with self.subTest(error=error):
++                with patch("services.balance.serial.Serial", side_effect=error):
++                    with self.assertLogs("services.balance") as logs:
++                        with self.assertRaises(type(error)):
++                            SerialBalanceReader("COM1", 9600, 8, "N", 1, 1)
++                self.assertTrue(any(reason in line and "Traceback" in line for line in logs.output))
++
++    def test_serial_read_error_restores_timeout(self):
++        connection = MagicMock(port="COM1", baudrate=9600, timeout=1, is_open=True)
++        connection.in_waiting = 1
++        connection.read.side_effect = OSError("disconnected")
++        reader = self.make_balance(connection)
++        with patch("services.balance.time.monotonic", return_value=0):
++            with self.assertLogs("services.balance"):
++                with self.assertRaises(OSError):
++                    reader.diagnose(5)
++        self.assertEqual(connection.timeout, 1)
++
++    def test_pyserial_wrapped_windows_open_errors(self):
++        for detail, reason in [("FileNotFoundError(2, 'missing', None, 2)", "inexistente"),
++                               ("PermissionError(13, 'denied', None, 5)", "ocupado")]:
++            with patch("services.balance.serial.Serial", side_effect=serial.SerialException(detail)):
++                with self.assertLogs("services.balance") as logs:
++                    with self.assertRaises(serial.SerialException):
++                        SerialBalanceReader("COM1", 9600, 8, "N", 1, 1)
++            self.assertTrue(any(reason in line for line in logs.output))
++
++    def test_command_closes_serial_on_failure(self):
++        reader = MagicMock()
++        reader.diagnose.side_effect = OSError("disconnected")
++        with patch("diagnostics.create_balance_reader", return_value=reader):
++            with self.assertLogs("diagnostics"):
++                self.assertEqual(run_diagnostic("balanza"), 1)
++        reader.connection.close.assert_called_once()
++
++    def test_serial_invalid_duration(self):
++        reader = self.make_balance(MagicMock())
++        for value in (0, -1, float("nan"), float("inf")):
++            with self.assertRaises(ValueError):
++                reader.diagnose(value)
++
++    def test_printer_raw_job_and_byte_count(self):
++        payload = build_diagnostic_tspl().encode("cp1252")
++        with patch("services.printer.win32print") as spooler:
++            spooler.StartDocPrinter.return_value = 42
++            spooler.WritePrinter.return_value = len(payload)
++            with self.assertLogs("services.printer") as logs:
++                TSCWindowsPrinter("TSC TTP-2410MT").diagnose()
++            spooler.OpenPrinter.assert_called_once_with("TSC TTP-2410MT")
++            spooler.WritePrinter.assert_called_once_with(spooler.OpenPrinter.return_value, payload)
++            self.assertEqual(spooler.StartDocPrinter.call_args.args[2][2], "RAW")
++            spooler.EndDocPrinter.assert_called_once()
++            spooler.ClosePrinter.assert_called_once()
++        self.assertTrue(any("job_id=42" in line for line in logs.output))
++        self.assertTrue(any("WritePrinter retornó:" in line for line in logs.output))
++        self.assertEqual(build_diagnostic_tspl().splitlines(),
++                         ['CLS', 'TEXT 30,30,"3",0,1,1,"TEST IMPRESORA"', 'PRINT 1'])
++
++    def test_printer_partial_write_fails_and_closes(self):
++        with patch("services.printer.win32print") as spooler:
++            spooler.StartDocPrinter.return_value = 42
++            spooler.WritePrinter.return_value = 1
++            with self.assertLogs("services.printer") as logs:
++                with self.assertRaises(OSError):
++                    TSCWindowsPrinter("TSC TTP-2410MT").diagnose()
++            spooler.ClosePrinter.assert_called_once()
++        self.assertTrue(any("Traceback" in line for line in logs.output))
++
++    def test_printer_rejected_job(self):
++        with patch("services.printer.win32print") as spooler:
++            spooler.StartDocPrinter.return_value = 0
++            with self.assertLogs("services.printer"):
++                with self.assertRaises(OSError):
++                    TSCWindowsPrinter("TSC TTP-2410MT").diagnose()
++            spooler.WritePrinter.assert_not_called()
++            spooler.ClosePrinter.assert_called_once()
++
++    def test_simulation_never_opens_hardware(self):
++        with patch.object(config, "BALANCE_MODE", "simulation"):
++            with patch.object(config, "PRINTER_MODE", "simulation"):
++                with patch("services.balance.serial.Serial") as serial_open:
++                    with patch("services.printer.win32print.OpenPrinter") as printer_open:
++                        self.assertEqual(run_diagnostic("balanza"), 0)
++                        self.assertEqual(run_diagnostic("impresora"), 0)
++        serial_open.assert_not_called()
++        printer_open.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/desktop/DIAGNOSTICO_HARDWARE.md
+@@ -0,0 +1,93 @@
++# Diagnóstico de hardware
++
++Los comandos leen el mismo `config.ini` que la aplicación y no abren la UI ni
++cargan Excel. Sin argumentos, la aplicación conserva su flujo habitual.
++No hay dependencias nuevas. No se implementa un parser de peso.
++
++## Prueba local segura
++
++Desde la raíz del proyecto, con ambos modos en `simulation`:
++
++```powershell
++desktop/.venv32/Scripts/python.exe desktop/app/main.py --diagnostico impresora
++desktop/.venv32/Scripts/python.exe desktop/app/main.py --diagnostico balanza
++Get-Content desktop/logs/sistema_pesaje.log -Tail 80
++```
++
++La simulación registra el TSPL de prueba y no abre impresora ni puerto serial.
++La prueba simulada de balanza termina inmediatamente, sin inventar bytes.
++
++## Producción
++
++Reconstruir primero el ejecutable con el entorno x86 y el `.spec` habitual:
++
++```powershell
++Set-Location desktop
++.venv32/Scripts/python.exe -m PyInstaller SistemaPesaje32.spec
++```
++
++Usar `config.ini` junto al ejecutable; en ejecución desde código se usa
++`desktop/config.ini`. El ejecutable anterior no contiene estos comandos.
++Para probar cada dispositivo, cambiar únicamente su modo en ese archivo:
++
++```ini
++[balance]
++mode = serial
++port = COM1
++baudrate = 9600
++bytesize = 8
++parity = N
++stopbits = 1
++timeout = 1
++diagnostic_seconds = 5
++
++[printer]
++mode = windows
++name = TSC TTP-2410MT
++```
++
++`9600` es el valor actual de configuración, todavía no confirmado para la
++GC LR-22. Para ensayar otro baudrate, editar ese valor y repetir el comando.
++No hay barrido automático ni transmisión hacia la balanza.
++Mantener la sección `[production]` existente sin cambios.
++
++Desde la carpeta del ejecutable reconstruido:
++
++```powershell
++Start-Process -FilePath .\SistemaPesaje32.exe -ArgumentList '--diagnostico impresora' -WindowStyle Hidden -Wait
++Start-Process -FilePath .\SistemaPesaje32.exe -ArgumentList '--diagnostico balanza' -WindowStyle Hidden -Wait
++Get-Content .\logs\sistema_pesaje.log -Tail 100
++```
++
++Cerrar la aplicación normal y otras herramientas seriales antes de la prueba
++de balanza: la aplicación normal en modo `serial` ya mantiene COM1 abierto.
++Volver a `simulation` para desactivar hardware real en pruebas posteriores.
++
++## Interpretación
++
++- Impresora: nombre exacto, bytes preparados, ID del trabajo RAW y retorno de
++  `WritePrinter`. Una escritura incompleta se considera error. La aceptación
++  del spooler no demuestra impresión física; comprobar que salga la etiqueta.
++  La plantilla usa solamente `CLS`, `TEXT` y `PRINT`: utiliza el tamaño actual
++  de etiqueta, sin calibrar ni guardar configuración.
++- Balanza: apertura correcta, puerto inexistente/desconectado, puerto ocupado
++  o acceso denegado, RAW de cada bloque, total de bytes y aviso de silencio.
++  Windows puede usar el mismo error para puerto ocupado y permisos insuficientes;
++  el traceback conserva el detalle original.
++- Bytes no ASCII o controles no imprimibles producen un aviso; esto permite
++  revisar baudrate/trama, pero no confirma por sí solo cuál es la causa.
++- La escucha usa `in_waiting` y lectura no bloqueante, sin terminadores ni
++  parsing, durante aproximadamente `diagnostic_seconds`. No limpia el buffer,
++  restaura el timeout y cierra el puerto al finalizar el comando.
++- El código de salida es 1 ante excepción y 0 si la prueba termina; silencio
++  serial también termina con 0 y queda señalado en el log.
++
++## Verificación automatizada
++
++Desde la raíz:
++
++```powershell
++desktop/.venv32/Scripts/python.exe -m unittest discover -s desktop/tests -v
++```
++
++Las pruebas reemplazan las APIs de hardware con mocks y no usan dispositivos.
